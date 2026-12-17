@@ -10,7 +10,13 @@
 - `tests/ai-gemini.test.ts`: 8 tests with a simulated Google client. 33 tests total pass.
 - Privacy note: on Gemini's **free** tier Google may use requests to improve its products. Fine for
   development; switch to a paid key (Gemini or Claude) before real users' data is processed.
-- Not yet verified end to end against the live Gemini API (waiting for `GEMINI_API_KEY`).
+- **Verified live (22:30):** real board generated for the 5-goal test account in ~90 s (538 input /
+  3,288 output tokens, served by Gemini 3.6 Flash via `gemini-3.5-flash`). Plans were specific and
+  safe: weight goal paced at ~0.35 kg/week with a doctor/dietitian note; savings goal with an
+  adviser note; gender-neutral affirmations.
+- Model choice self-corrects: tries `gemini-3.5-flash` → `gemini-3.8-flash` → `gemini-3.5-flash-lite`,
+  skipping models that are missing or not free for the key, and remembers the one that works.
+  2-minute timeout per call. (`gemini-flash-latest` and 2.5 models don't exist for new keys.)
 
 ## Phase 2 (revised) — AI vision board (2026-12-17) ✅
 

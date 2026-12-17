@@ -36,8 +36,7 @@ export type ProviderRequest<T extends z.ZodType> = {
 export type ProviderResult<T> = { output: T; model: string; inputTokens?: number; outputTokens?: number };
 
 const DEFAULT_MODEL: Record<ProviderName, string> = {
-  // Always points to Google's current Flash model, which is on the free tier.
-  gemini: "gemini-flash-latest",
+  gemini: "gemini-3.5-flash",
   anthropic: "claude-opus-5-5",
 };
 
@@ -74,38 +73,66 @@ export function jsonSchema(schema: z.ZodType) {
   return json;
 }
 
+/**
+ * Flash models to try in order when AI_MODEL isn't set. Google renames and retires models
+ * often, and free-tier access differs per model, so a missing model (404) or one with no free
+ * quota is skipped and the first that works is remembered for later calls.
+ */
+// Checked against a free key on 2026-12-17 (2.5 models are retired for new keys).
+const GEMINI_CANDIDATES = ["gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"];
+let workingGeminiModel: string | null = null;
+const GEMINI_TIMEOUT_MS = 120_000;
+
+function unavailableModel(e: InstanceType<typeof GeminiApiError>) {
+  // 404: model doesn't exist for this key. 429 with a zero limit: not on this key's free tier.
+  return e.status === 404 || (e.status === 429 && /limit:\s*0\b/i.test(e.message));
+}
+
 async function callGemini<T extends z.ZodType>(req: ProviderRequest<T>): Promise<ProviderResult<z.infer<T>>> {
   gemini ??= new GoogleGenAI({ apiKey: env.GEMINI_API_KEY });
-  const model = modelFor("gemini");
+  const candidates = env.AI_MODEL ? [env.AI_MODEL] : workingGeminiModel ? [workingGeminiModel, ...GEMINI_CANDIDATES.filter((m) => m !== workingGeminiModel)] : GEMINI_CANDIDATES;
+
   let response;
-  try {
-    response = await gemini.models.generateContent({
-      model,
-      contents: req.prompt,
-      config: {
-        systemInstruction: req.system,
-        responseMimeType: "application/json",
-        responseJsonSchema: jsonSchema(req.schema),
-        maxOutputTokens: req.maxTokens,
-        temperature: 0.7,
-      },
-    });
-  } catch (e) {
-    if (e instanceof GeminiApiError) {
-      if (e.status === 429) {
-        throw new ProviderError("The free AI quota is used up for now. Please try again in a few minutes.", "rate_limited");
+  let model = candidates[0];
+  for (let i = 0; i < candidates.length; i++) {
+    model = candidates[i];
+    try {
+      response = await gemini.models.generateContent({
+        model,
+        contents: req.prompt,
+        config: {
+          systemInstruction: req.system,
+          responseMimeType: "application/json",
+          responseJsonSchema: jsonSchema(req.schema),
+          maxOutputTokens: req.maxTokens,
+          temperature: 0.7,
+          httpOptions: { timeout: GEMINI_TIMEOUT_MS },
+        },
+      });
+      workingGeminiModel = model;
+      break;
+    } catch (e) {
+      if (e instanceof GeminiApiError) {
+        if (unavailableModel(e) && i < candidates.length - 1) {
+          console.warn(`[ai] Gemini model ${model} unavailable (${e.status}); trying ${candidates[i + 1]}`);
+          continue;
+        }
+        if (e.status === 429) {
+          throw new ProviderError("The free AI quota is used up for now. Please try again in a few minutes.", "rate_limited");
+        }
+        if ((e.status === 400 && /api key/i.test(e.message)) || e.status === 401 || e.status === 403) {
+          throw new ProviderError("The Gemini API key was rejected. Check GEMINI_API_KEY on the server.", "not_configured");
+        }
+        console.error("[ai] Gemini error", model, e.status, e.message);
+        throw new ProviderError("The AI service had a problem. Please try again.");
       }
-      if (e.status === 400 && /api key/i.test(e.message)) {
-        throw new ProviderError("The Gemini API key was rejected. Check GEMINI_API_KEY on the server.", "not_configured");
+      if (e instanceof Error && /abort|timeout/i.test(`${e.name} ${e.message}`)) {
+        throw new ProviderError("The AI took too long to answer. Please try again.");
       }
-      if (e.status === 401 || e.status === 403) {
-        throw new ProviderError("The Gemini API key was rejected. Check GEMINI_API_KEY on the server.", "not_configured");
-      }
-      console.error("[ai] Gemini error", e.status, e.message);
-      throw new ProviderError("The AI service had a problem. Please try again.");
+      throw e;
     }
-    throw e;
   }
+  if (!response) throw new ProviderError("The AI service had a problem. Please try again.");
 
   const finish = response.candidates?.[0]?.finishReason;
   if (response.promptFeedback?.blockReason || finish === "SAFETY" || finish === "PROHIBITED_CONTENT" || finish === "BLOCKLIST") {

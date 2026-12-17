@@ -44,11 +44,28 @@ describe("Gemini provider", () => {
     expect(result).toEqual({ output: { title: "Run", steps: ["a"], note: null }, model: "gemini-flash-test", inputTokens: 10, outputTokens: 25 });
 
     const call = google.generate.mock.lastCall![0];
-    expect(call.model).toBe("gemini-flash-latest");
+    expect(call.model).toBe("gemini-3.5-flash");
     expect(call.config.systemInstruction).toBe("sys");
     expect(call.config.responseMimeType).toBe("application/json");
     expect(call.config.responseJsonSchema.$schema).toBeUndefined();
     expect(call.config.responseJsonSchema.required).toEqual(["title", "steps", "note"]);
+  });
+
+  it("skips models that don't exist or aren't free for the key, and remembers the one that works", async () => {
+    const seen: string[] = [];
+    google.generate.mockImplementation(async ({ model }: { model: string }) => {
+      seen.push(model);
+      if (model === "gemini-3.5-flash") throw new ApiError({ message: "models/gemini-3.5-flash is not found", status: 404 });
+      if (model === "gemini-3.8-flash") throw new ApiError({ message: "Quota exceeded, limit: 0, model: gemini-3.8-flash", status: 429 });
+      return ok(JSON.stringify({ title: "x", steps: [], note: null }));
+    });
+    const first = await callProvider("gemini", req);
+    expect(seen).toEqual(["gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+    expect(first.output.title).toBe("x");
+
+    seen.length = 0;
+    await callProvider("gemini", req);
+    expect(seen).toEqual(["gemini-3.5-flash-lite"]); // remembered
   });
 
   it("produces a plain JSON schema for the real board plan", () => {
